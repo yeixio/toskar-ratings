@@ -9,4 +9,4 @@ resources:
 # The release a v* tag published (.github/workflows/release.yml).
 images:
   - name: ghcr.io/yeixio/toskar-ratings
-    newTag: v0.1.0
+    newTag: v0.2.0
