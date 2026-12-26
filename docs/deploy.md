@@ -67,6 +67,17 @@ Point a DNS record for `ratings.toskar.ai` at the host. Caddy gets a certificate
 
 The image is built and pushed to `ghcr.io/yeixio/toskar-ratings` when a `v*` tag is pushed (`.github/workflows/release.yml`).
 
+### Quantum computers
+
+Traffic recorded today could be read later by a large quantum computer unless its keys are agreed with ML-KEM as well as X25519 (#21, checked 2026-12-26).
+
+- **TLS ends in front of the service.** The service speaks plain HTTP to its proxy and has no TLS settings of its own. The proxy must offer `X25519MLKEM768`: ingress-nginx does when it's built with OpenSSL 3.5 or later, and Caddy does by default from 2.10. Check with OpenSSL 3.5 or later: `openssl s_client -connect ratings.toskar.ai:443 -groups X25519MLKEM768 </dev/null` connects only if the server has it.
+- **Toskar offers it** on every connection, so ratings and benchmarks people share are covered.
+- **Stored data** has no keys to protect: client IDs are kept as HMAC-SHA-256 hashes, which quantum computers don't meaningfully weaken.
+- **Nothing is signed** here, neither ratings nor the published aggregates.
+
+### Settings
+
 | Variable | Default | |
 | --- | --- | --- |
 | `RATINGS_ADDR` | `:8080` | Listen address |
