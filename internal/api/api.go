@@ -72,6 +72,10 @@ func (s *Server) Handler() http.Handler {
 	mux.HandleFunc("DELETE /v1/ratings/{key}", s.limited(s.writes, s.delete))
 	mux.HandleFunc("GET /v1/models/{model}/ratings", s.limited(s.reads, s.modelRatings))
 	mux.HandleFunc("GET /v1/aggregates", s.limited(s.reads, s.aggregates))
+	mux.HandleFunc("POST /v1/benchmarks", s.limited(s.writes, s.createBenchmark))
+	mux.HandleFunc("DELETE /v1/benchmarks/{key}", s.limited(s.writes, s.deleteBenchmark))
+	mux.HandleFunc("GET /v1/benchmarks", s.limited(s.reads, s.benchmarks))
+	mux.HandleFunc("GET /v1/models/{model}/benchmarks", s.limited(s.reads, s.modelBenchmarks))
 	mux.HandleFunc("GET /v1/admin/batches", s.admin(s.batches))
 	mux.HandleFunc("POST /v1/admin/invalidate", s.admin(s.invalidate))
 	return mux
@@ -181,7 +185,7 @@ func decode(w http.ResponseWriter, r *http.Request, v any) bool {
 	dec := json.NewDecoder(http.MaxBytesReader(w, r.Body, maxBody))
 	dec.DisallowUnknownFields()
 	if err := dec.Decode(v); err != nil {
-		fail(w, http.StatusBadRequest, "the body is not a valid rating: "+err.Error())
+		fail(w, http.StatusBadRequest, "the body is not valid: "+err.Error())
 		return false
 	}
 	return true
@@ -275,32 +279,43 @@ type modelResponse struct {
 	Tiers         []aggregate.Stats `json:"tiers"`
 }
 
-// modelRatings answers "how do people with hardware like mine rate this?"
-// for one configuration, narrowest tier first.
-func (s *Server) modelRatings(w http.ResponseWriter, r *http.Request) {
+// configQuery reads which configuration, and optionally which hardware, a
+// request asks about. It answers 400 when they aren't ones a rating could
+// have.
+func configQuery(w http.ResponseWriter, r *http.Request) (c store.Config, h schema.Hardware, hasHardware, ok bool) {
 	q := r.URL.Query()
-	c := store.Config{Model: r.PathValue("model"), Format: q.Get("format"), Quantization: q.Get("quantization"), Runtime: q.Get("runtime"), Backend: q.Get("backend")}
+	c = store.Config{Model: r.PathValue("model"), Format: q.Get("format"), Quantization: q.Get("quantization"), Runtime: q.Get("runtime"), Backend: q.Get("backend")}
 	// The hardware asked about, or a stand-in of the runtime's kind, so the
 	// whole query is checked as a rating would be: a phone's key goes with
 	// llama.rn, and a computer's with the others.
 	hw := q.Get("hardware")
-	probeHW := schema.Hardware{Platform: "linux", Architecture: "amd64", Vendor: "cpu", Family: "probe", MemoryType: "system", MemoryBucket: "8-16"}
+	h = schema.Hardware{Platform: "linux", Architecture: "amd64", Vendor: "cpu", Family: "probe", MemoryType: "system", MemoryBucket: "8-16"}
 	if c.Runtime == schema.PhoneRuntime {
-		probeHW = schema.Hardware{Platform: "android", Architecture: "arm64", Vendor: "google", Family: "tensor", MemoryType: "unified", MemoryBucket: "8-12"}
+		h = schema.Hardware{Platform: "android", Architecture: "arm64", Vendor: "google", Family: "tensor", MemoryType: "unified", MemoryBucket: "8-12"}
 	}
 	if hw != "" {
-		h, err := schema.ParseKey(hw)
+		parsed, err := schema.ParseKey(hw)
 		if err != nil {
 			fail(w, http.StatusBadRequest, err.Error())
-			return
+			return c, h, false, false
 		}
-		probeHW = h
+		h, hasHardware = parsed, true
 	}
 	probe := schema.Rating{SchemaVersion: schema.Version, ClientID: strings.Repeat("0", 32), Stars: 3,
 		Model: schema.Model{ID: c.Model, Format: c.Format, Quantization: c.Quantization}, Runtime: schema.Runtime{Type: c.Runtime, Backend: c.Backend},
-		Hardware: probeHW}
+		Hardware: h}
 	if err := probe.Validate(); err != nil {
 		fail(w, http.StatusBadRequest, err.Error())
+		return c, h, false, false
+	}
+	return c, h, hasHardware, true
+}
+
+// modelRatings answers "how do people with hardware like mine rate this?"
+// for one configuration, narrowest tier first.
+func (s *Server) modelRatings(w http.ResponseWriter, r *http.Request) {
+	c, probeHW, hasHardware, ok := configQuery(w, r)
+	if !ok {
 		return
 	}
 	rows, err := s.Store.ForConfig(r.Context(), c)
@@ -316,7 +331,7 @@ func (s *Server) modelRatings(w http.ResponseWriter, r *http.Request) {
 	}
 	prior := aggregate.Prior(mean, n)
 	resp := modelResponse{SchemaVersion: schema.Version, Model: c.Model, Format: c.Format, Quantization: c.Quantization, Runtime: c.Runtime, Backend: c.Backend, Tiers: []aggregate.Stats{}}
-	if hw != "" {
+	if hasHardware {
 		resp.Tiers = aggregate.ForHardware(rows, probeHW, c.Backend, prior)
 	} else if len(rows) > 0 {
 		resp.Tiers = []aggregate.Stats{aggregate.Global(rows, prior)}
@@ -380,6 +395,6 @@ func (s *Server) invalidate(w http.ResponseWriter, r *http.Request) {
 		fail(w, http.StatusBadRequest, err.Error())
 		return
 	}
-	s.Log.Info("invalidated ratings", "batch", req.Batch, "key", req.Key, "count", n)
+	s.Log.Info("invalidated", "batch", req.Batch, "key", req.Key, "count", n)
 	writeJSON(w, http.StatusOK, map[string]int64{"invalidated": n})
 }

@@ -78,7 +78,30 @@ CREATE TABLE IF NOT EXISTS ratings (
 	updated_at TEXT NOT NULL
 );
 CREATE INDEX IF NOT EXISTS ratings_config ON ratings (model, format, quantization, runtime, backend);
-CREATE INDEX IF NOT EXISTS ratings_batch ON ratings (batch);`)
+CREATE INDEX IF NOT EXISTS ratings_batch ON ratings (batch);
+CREATE TABLE IF NOT EXISTS benchmarks (
+	key TEXT PRIMARY KEY,
+	client_hash TEXT NOT NULL,
+	model TEXT NOT NULL,
+	format TEXT NOT NULL,
+	quantization TEXT NOT NULL,
+	runtime TEXT NOT NULL,
+	backend TEXT NOT NULL,
+	tier0 TEXT NOT NULL,
+	tier1 TEXT NOT NULL,
+	tier2 TEXT NOT NULL,
+	tier3 TEXT NOT NULL,
+	file_sha256 TEXT NOT NULL DEFAULT '',
+	results TEXT NOT NULL,
+	app_version TEXT NOT NULL DEFAULT '',
+	runtime_version TEXT NOT NULL DEFAULT '',
+	batch TEXT NOT NULL DEFAULT '',
+	invalid INTEGER NOT NULL DEFAULT 0,
+	created_at TEXT NOT NULL,
+	updated_at TEXT NOT NULL
+);
+CREATE INDEX IF NOT EXISTS benchmarks_config ON benchmarks (model, format, quantization, runtime, backend);
+CREATE INDEX IF NOT EXISTS benchmarks_batch ON benchmarks (batch);`)
 	if err != nil {
 		return err
 	}
@@ -118,8 +141,14 @@ func (s *Store) ClientHash(clientID string) string {
 
 // Key identifies one client's rating of one configuration.
 func (s *Store) Key(r schema.Rating) string {
+	return s.setupKey("key", r.ClientID, r.Model, r.Runtime, r.Hardware)
+}
+
+// setupKey is one client's record of one configuration on one hardware
+// class; kind keeps ratings' and benchmarks' keys apart.
+func (s *Store) setupKey(kind, clientID string, model schema.Model, rt schema.Runtime, h schema.Hardware) string {
 	m := hmac.New(sha256.New, s.secret)
-	for _, p := range []string{"key", r.ClientID, r.Model.ID, r.Model.Format, r.Model.Quantization, r.Runtime.Type, r.Runtime.Backend, r.Hardware.Key()} {
+	for _, p := range []string{kind, clientID, model.ID, model.Format, model.Quantization, rt.Type, rt.Backend, h.Key()} {
 		m.Write([]byte(p + "\x00"))
 	}
 	return hex.EncodeToString(m.Sum(nil))[:32]
@@ -163,9 +192,11 @@ func nonNil(t []string) []string {
 	return t
 }
 
-func (s *Store) owner(ctx context.Context, key, clientID string) error {
+// owner checks that a record of table (ratings or benchmarks) is the
+// client's.
+func (s *Store) owner(ctx context.Context, table, key, clientID string) error {
 	var hash string
-	err := s.db.QueryRowContext(ctx, `SELECT client_hash FROM ratings WHERE key = ?`, key).Scan(&hash)
+	err := s.db.QueryRowContext(ctx, `SELECT client_hash FROM `+table+` WHERE key = ?`, key).Scan(&hash)
 	if errors.Is(err, sql.ErrNoRows) {
 		return ErrNotFound
 	}
@@ -180,7 +211,7 @@ func (s *Store) owner(ctx context.Context, key, clientID string) error {
 
 // Update changes the stars, tags, observations, and language of a client's rating.
 func (s *Store) Update(ctx context.Context, key, clientID string, stars int, tags []string, obs *schema.Observations, language, batch string) error {
-	if err := s.owner(ctx, key, clientID); err != nil {
+	if err := s.owner(ctx, "ratings", key, clientID); err != nil {
 		return err
 	}
 	t, _ := json.Marshal(nonNil(tags))
@@ -195,7 +226,7 @@ func (s *Store) Update(ctx context.Context, key, clientID string, stars int, tag
 
 // Delete removes a client's rating.
 func (s *Store) Delete(ctx context.Context, key, clientID string) error {
-	if err := s.owner(ctx, key, clientID); err != nil {
+	if err := s.owner(ctx, "ratings", key, clientID); err != nil {
 		return err
 	}
 	_, err := s.db.ExecContext(ctx, `DELETE FROM ratings WHERE key = ?`, key)
@@ -264,14 +295,20 @@ func (s *Store) Mean(ctx context.Context) (float64, int, error) {
 
 // Batch is a group of writes, for spotting floods.
 type Batch struct {
-	Batch   string `json:"batch"`
-	Ratings int    `json:"ratings"`
-	Invalid int    `json:"invalid"`
+	Batch      string `json:"batch"`
+	Ratings    int    `json:"ratings"`
+	Benchmarks int    `json:"benchmarks"`
+	Invalid    int    `json:"invalid"`
 }
 
 // Batches lists the batches written since a time, largest first.
 func (s *Store) Batches(ctx context.Context, since time.Time) ([]Batch, error) {
-	rs, err := s.db.QueryContext(ctx, `SELECT batch, COUNT(*), SUM(invalid) FROM ratings WHERE updated_at >= ? GROUP BY batch ORDER BY COUNT(*) DESC LIMIT 200`,
+	rs, err := s.db.QueryContext(ctx, `
+SELECT batch, SUM(rating), SUM(1 - rating), SUM(invalid) FROM (
+	SELECT batch, 1 AS rating, invalid FROM ratings WHERE updated_at >= ?1
+	UNION ALL
+	SELECT batch, 0, invalid FROM benchmarks WHERE updated_at >= ?1
+) GROUP BY batch ORDER BY COUNT(*) DESC LIMIT 200`,
 		since.UTC().Format(time.RFC3339))
 	if err != nil {
 		return nil, err
@@ -280,7 +317,7 @@ func (s *Store) Batches(ctx context.Context, since time.Time) ([]Batch, error) {
 	out := []Batch{}
 	for rs.Next() {
 		var b Batch
-		if err := rs.Scan(&b.Batch, &b.Ratings, &b.Invalid); err != nil {
+		if err := rs.Scan(&b.Batch, &b.Ratings, &b.Benchmarks, &b.Invalid); err != nil {
 			return nil, err
 		}
 		out = append(out, b)
@@ -288,21 +325,27 @@ func (s *Store) Batches(ctx context.Context, since time.Time) ([]Batch, error) {
 	return out, rs.Err()
 }
 
-// Invalidate marks a batch's ratings, or one rating by key, as invalid, so
-// they no longer count. It returns how many changed.
+// Invalidate marks a batch's ratings and benchmarks, or one of either by
+// key, as invalid, so they no longer count. It returns how many changed.
 func (s *Store) Invalidate(ctx context.Context, batch, key string) (int64, error) {
-	var res sql.Result
-	var err error
-	switch {
-	case key != "":
-		res, err = s.db.ExecContext(ctx, `UPDATE ratings SET invalid = 1 WHERE key = ?`, key)
-	case batch != "":
-		res, err = s.db.ExecContext(ctx, `UPDATE ratings SET invalid = 1 WHERE batch = ?`, batch)
-	default:
+	column, value := "batch", batch
+	if key != "" {
+		column, value = "key", key
+	}
+	if value == "" {
 		return 0, errors.New("give a batch or a key")
 	}
-	if err != nil {
-		return 0, err
+	var changed int64
+	for _, table := range []string{"ratings", "benchmarks"} {
+		res, err := s.db.ExecContext(ctx, `UPDATE `+table+` SET invalid = 1 WHERE `+column+` = ?`, value)
+		if err != nil {
+			return changed, err
+		}
+		n, err := res.RowsAffected()
+		if err != nil {
+			return changed, err
+		}
+		changed += n
 	}
-	return res.RowsAffected()
+	return changed, nil
 }

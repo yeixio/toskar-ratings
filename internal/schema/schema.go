@@ -161,6 +161,57 @@ func oneOf(field, v string, allowed []string) error {
 	return nil
 }
 
+// validateSetup checks what a rating and a benchmark share: who sent it, the
+// model, what ran it, and the hardware class.
+func validateSetup(version int, clientID string, m Model, rt Runtime, h Hardware, appVersion string) error {
+	var errs []error
+	add := func(err error) {
+		if err != nil {
+			errs = append(errs, err)
+		}
+	}
+	if version != Version {
+		add(fmt.Errorf("schema_version must be %d", Version))
+	}
+	if !clientRe.MatchString(clientID) {
+		add(errors.New("client_id must be 32 to 64 random hex characters"))
+	}
+	if !modelRe.MatchString(m.ID) {
+		add(errors.New("model.id must be a lower-case slug"))
+	}
+	add(oneOf("model.format", m.Format, Formats))
+	if !quantRe.MatchString(m.Quantization) {
+		add(errors.New("model.quantization must be like Q4_K_M"))
+	}
+	add(oneOf("runtime.type", rt.Type, Runtimes))
+	add(oneOf("runtime.backend", rt.Backend, Backends))
+	if rt.Version != "" && !versionRe.MatchString(rt.Version) {
+		add(errors.New("runtime.version is not a version"))
+	}
+	add(h.Validate())
+	phone := IsPhone(h.Platform)
+	switch {
+	case phone && rt.Type != PhoneRuntime:
+		add(fmt.Errorf("runtime.type must be %s on a phone or tablet", PhoneRuntime))
+	case phone:
+		add(oneOf("runtime.backend", rt.Backend, PhoneBackends))
+	case rt.Type == PhoneRuntime:
+		add(fmt.Errorf("runtime.type %s is only for phones and tablets", PhoneRuntime))
+	}
+	if phone {
+		if rt.Version != "" && !phoneVersionRe.MatchString(rt.Version) {
+			add(errors.New("runtime.version must be numbers such as 0.6.3 on a phone or tablet"))
+		}
+		if appVersion != "" && !phoneVersionRe.MatchString(appVersion) {
+			add(errors.New("app_version must be numbers such as 1.12.1 on a phone or tablet"))
+		}
+	}
+	if appVersion != "" && !versionRe.MatchString(appVersion) {
+		add(errors.New("app_version is not a version"))
+	}
+	return errors.Join(errs...)
+}
+
 // Validate checks a rating, rejecting impossible values.
 func (r Rating) Validate() error {
 	var errs []error
@@ -169,42 +220,7 @@ func (r Rating) Validate() error {
 			errs = append(errs, err)
 		}
 	}
-	if r.SchemaVersion != Version {
-		add(fmt.Errorf("schema_version must be %d", Version))
-	}
-	if !clientRe.MatchString(r.ClientID) {
-		add(errors.New("client_id must be 32 to 64 random hex characters"))
-	}
-	if !modelRe.MatchString(r.Model.ID) {
-		add(errors.New("model.id must be a lower-case slug"))
-	}
-	add(oneOf("model.format", r.Model.Format, Formats))
-	if !quantRe.MatchString(r.Model.Quantization) {
-		add(errors.New("model.quantization must be like Q4_K_M"))
-	}
-	add(oneOf("runtime.type", r.Runtime.Type, Runtimes))
-	add(oneOf("runtime.backend", r.Runtime.Backend, Backends))
-	if r.Runtime.Version != "" && !versionRe.MatchString(r.Runtime.Version) {
-		add(errors.New("runtime.version is not a version"))
-	}
-	add(r.Hardware.Validate())
-	phone := IsPhone(r.Hardware.Platform)
-	switch {
-	case phone && r.Runtime.Type != PhoneRuntime:
-		add(fmt.Errorf("runtime.type must be %s on a phone or tablet", PhoneRuntime))
-	case phone:
-		add(oneOf("runtime.backend", r.Runtime.Backend, PhoneBackends))
-	case r.Runtime.Type == PhoneRuntime:
-		add(fmt.Errorf("runtime.type %s is only for phones and tablets", PhoneRuntime))
-	}
-	if phone {
-		if r.Runtime.Version != "" && !phoneVersionRe.MatchString(r.Runtime.Version) {
-			add(errors.New("runtime.version must be numbers such as 0.6.3 on a phone or tablet"))
-		}
-		if r.AppVersion != "" && !phoneVersionRe.MatchString(r.AppVersion) {
-			add(errors.New("app_version must be numbers such as 1.12.1 on a phone or tablet"))
-		}
-	}
+	add(validateSetup(r.SchemaVersion, r.ClientID, r.Model, r.Runtime, r.Hardware, r.AppVersion))
 	if r.Stars < 1 || r.Stars > 5 {
 		add(errors.New("stars must be 1 to 5"))
 	}
@@ -231,9 +247,6 @@ func (r Rating) Validate() error {
 		if o.ContextBand != "" {
 			add(oneOf("observations.context_band", o.ContextBand, Contexts))
 		}
-	}
-	if r.AppVersion != "" && !versionRe.MatchString(r.AppVersion) {
-		add(errors.New("app_version is not a version"))
 	}
 	if !ValidLanguage(r.Language) {
 		add(errors.New("language must be a base language tag such as es, or zh-Hans or zh-Hant"))
