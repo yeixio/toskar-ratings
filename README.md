@@ -44,7 +44,7 @@ Never sent or stored:
 
 The `client_id` is random, made once per installation, and lets a person update or delete their own rating or benchmark. The service stores only a keyed hash of it. Addresses are used only for rate limits and batch tags, never stored: a batch tag is the hour plus a keyed hash of the network prefix, so an abusive flood can be found and invalidated.
 
-The public aggregates have no per-person records. A cohort is published only with at least 3 ratings, and exact-hardware cohorts are never published. Ratings by language are published per model configuration, with the same minimum, and never split by hardware. A daily snapshot goes to [yeixio/toskar-model-data](https://github.com/yeixio/toskar-model-data).
+The public aggregates have no per-person records. A cohort is published only with at least 3 ratings, and what Toskar observed only with 3 ratings that shared it. Exact-hardware cohorts are never published. Ratings by language are published per model configuration, with the same minimum, and never split by hardware. A daily snapshot goes to [yeixio/toskar-model-data](https://github.com/yeixio/toskar-model-data).
 
 ## API
 
