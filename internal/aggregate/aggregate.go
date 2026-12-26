@@ -75,6 +75,18 @@ func confidence(n int) string {
 // Summarize computes a cohort's stats. prior is the mean the weighted
 // score leans toward.
 func Summarize(tier int, cohort string, rows []store.Row, prior float64) Stats {
+	return summarize(tier, cohort, rows, prior, 1)
+}
+
+// public is Summarize for the published snapshot. Observations are optional,
+// so each needs MinPublic ratings of its own that shared it: with one, its
+// median would be that person's speed.
+func public(tier int, cohort string, rows []store.Row, prior float64) Stats {
+	return summarize(tier, cohort, rows, prior, MinPublic)
+}
+
+// summarize leaves out what fewer than least ratings shared.
+func summarize(tier int, cohort string, rows []store.Row, prior float64, least int) Stats {
 	s := Stats{Tier: schema.TierNames[tier], Cohort: cohort, Ratings: len(rows), Confidence: confidence(len(rows))}
 	if len(rows) == 0 {
 		return s
@@ -82,7 +94,7 @@ func Summarize(tier int, cohort string, rows []store.Row, prior float64) Stats {
 	sum := 0
 	tags := map[string]int{}
 	var tps, ttft []float64
-	var starts, failures, crashes, ooms int
+	var starters, starts, failures, crashes, ooms int
 	for _, r := range rows {
 		sum += r.Stars
 		for _, t := range r.Tags {
@@ -95,6 +107,9 @@ func Summarize(tier int, cohort string, rows []store.Row, prior float64) Stats {
 			}
 			if o.TTFTMillis > 0 {
 				ttft = append(ttft, float64(o.TTFTMillis))
+			}
+			if o.Starts > 0 {
+				starters++
 			}
 			starts += o.Starts
 			failures += o.StartFailures
@@ -112,19 +127,21 @@ func Summarize(tier int, cohort string, rows []store.Row, prior float64) Stats {
 	if len(tags) > 0 {
 		s.Tags = tags
 	}
-	if len(tps) > 0 {
+	if len(tps) >= least {
 		v := round(median(tps), 1)
 		s.MedianTokensPerSecond = &v
 	}
-	if len(ttft) > 0 {
+	if len(ttft) >= least {
 		v := math.Round(median(ttft))
 		s.MedianTTFTMillis = &v
 	}
-	if starts > 0 {
+	if starters >= least {
 		v := round(float64(starts-failures)/float64(starts), 3)
 		s.SuccessfulStartRate = &v
 	}
-	if s.Observed > 0 {
+	if s.Observed < least {
+		s.Observed = 0
+	} else {
 		c, o := round(float64(crashes)/float64(s.Observed), 3), round(float64(ooms)/float64(s.Observed), 3)
 		s.CrashRate, s.OutOfMemoryRate = &c, &o
 	}
@@ -253,11 +270,11 @@ func Public(rows []store.Row, prior float64, now time.Time) Snapshot {
 			sort.Strings(keys)
 			for _, k := range keys {
 				if len(by[k]) >= MinPublic {
-					m.Cohorts = append(m.Cohorts, Summarize(tier, k, by[k], prior))
+					m.Cohorts = append(m.Cohorts, public(tier, k, by[k], prior))
 				}
 			}
 		}
-		m.Cohorts = append(m.Cohorts, Global(rs, prior))
+		m.Cohorts = append(m.Cohorts, public(schema.TierGlobal, "", rs, prior))
 		m.Languages = byLanguage(rs, prior)
 		snap.Models = append(snap.Models, m)
 	}
@@ -269,7 +286,7 @@ func Public(rows []store.Row, prior float64, now time.Time) Snapshot {
 		if a.Quantization != b.Quantization {
 			return a.Quantization < b.Quantization
 		}
-		return a.Runtime+a.Backend < b.Runtime+b.Backend
+		return a.Format+a.Runtime+a.Backend < b.Format+b.Runtime+b.Backend
 	})
 	return snap
 }
