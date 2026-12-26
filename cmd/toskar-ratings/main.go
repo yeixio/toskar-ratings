@@ -3,6 +3,7 @@
 //
 //	toskar-ratings serve
 //	toskar-ratings snapshot -out ratings.json
+//	toskar-ratings snapshot -benchmarks -out benchmarks.json
 //
 // Configuration is by environment:
 //
@@ -77,9 +78,15 @@ func main() {
 	case "snapshot":
 		fs := flag.NewFlagSet("snapshot", flag.ExitOnError)
 		out := fs.String("out", "-", "file to write, or - for standard output")
+		benchmarks := fs.Bool("benchmarks", false, "write the benchmark aggregates instead of the ratings")
 		_ = fs.Parse(os.Args[2:])
 		req, _ := http.NewRequest(http.MethodGet, "/", nil)
-		snap, err := srv.Snapshot(req)
+		var snap any
+		if *benchmarks {
+			snap, err = srv.BenchmarkSnapshot(req)
+		} else {
+			snap, err = srv.Snapshot(req)
+		}
 		if err != nil {
 			log.Error("snapshot", "err", err)
 			os.Exit(1)
