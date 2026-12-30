@@ -26,7 +26,7 @@ jobs:
         run: test -z "$(gofmt -l .)" || (gofmt -l . && exit 1)
       - run: go vet ./...
       - run: go test -race ./...
-      - uses: golangci/golangci-lint-action@v9
+      - uses: golangci/golangci-lint-action@v10
       - name: Schemas are valid JSON
         run: for f in schema/*.json; do python3 -m json.tool "$f" > /dev/null; done
   # Docker builds run where TRUSTED_RUNS_ON says: the home runners once
